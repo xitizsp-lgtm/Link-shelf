@@ -2,15 +2,11 @@ services:
   - type: web
     name: link-shelf
     runtime: node
-    plan: starter          # disks need a paid plan; free plans lose saved links on restart
-    buildCommand: echo "no build needed"
+    plan: free
+    buildCommand: npm install
     startCommand: node server.js
     envVars:
-      - key: SIGNUP_CODE  # an invite code you choose; needed to create an account
+      - key: DATABASE_URL  # the connection string from your free Neon database (see README)
         sync: false
-      - key: DATA_DIR
-        value: /var/data
-    disk:
-      name: link-data
-      mountPath: /var/data
-      sizeGB: 1
+      - key: SIGNUP_CODE   # an invite code you choose; needed to create an account
+        sync: false

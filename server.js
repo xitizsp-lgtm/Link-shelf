@@ -1,7 +1,7 @@
 const http = require('http'), fs = require('fs'), path = require('path'), dns = require('dns').promises, net = require('net');
-const PORT = process.env.PORT || 3000, CODE = process.env.SIGNUP_CODE || '';
-const DIR = process.env.DATA_DIR || path.join(__dirname, 'data'), FILE = path.join(DIR, 'links.json');
-fs.mkdirSync(DIR, { recursive: true });
+const PORT = process.env.PORT || 3000, CODE = process.env.SIGNUP_CODE || '', MAX_USERS = +process.env.MAX_USERS || 20;
+const store = require('./store')({ dir: process.env.DATA_DIR || path.join(__dirname, 'data'), url: process.env.DATABASE_URL || '' });
+if (!store.persistent) console.warn('WARNING: no permanent storage detected. Accounts and saved data will be erased on restart. Set DATABASE_URL to a free database (see README), or add a Render Disk.');
 
 const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
 const readBody = req => new Promise(ok => {
@@ -76,22 +76,16 @@ function category(url, m) {
 }
 
 const crypto = require('crypto');
-const USERS = path.join(DIR, 'users.json'), SESS = path.join(DIR, 'sessions.json');
-const MAX_USERS = +process.env.MAX_USERS || 20;
-const rd = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
-const wr = (f, o) => { fs.writeFileSync(f + '.tmp', JSON.stringify(o)); fs.renameSync(f + '.tmp', f); };
 const hashPw = (pw, salt) => crypto.scryptSync(pw, salt, 32);
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const udir = uid => { const d = path.join(DIR, 'u', uid); fs.mkdirSync(d, { recursive: true }); return d; };
-function newSession(uid) {
-  const s = rd(SESS, {}), now = Date.now();
-  for (const t in s) if (s[t].exp < now) delete s[t];
+async function newSession(uid) {
   const token = crypto.randomBytes(24).toString('hex');
-  s[token] = { uid, exp: now + 365 * 864e5 }; wr(SESS, s); return token;
+  await store.addSession(token, uid, Date.now() + 365 * 864e5);
+  return token;
 }
-function userOf(req) {
-  const t = req.headers['x-token']; if (!t) return null;
-  const s = rd(SESS, {})[t]; return s && s.exp > Date.now() ? s.uid : null;
+async function userOf(req) {
+  const t = req.headers['x-token']; if (!t || typeof t !== 'string') return null;
+  const s = await store.getSession(t); return s && s.exp > Date.now() ? s.uid : null;
 }
 async function account(p, req, res) {
   const b = await readBody(req);
@@ -100,42 +94,39 @@ async function account(p, req, res) {
     if (!/^[a-z0-9_.-]{3,30}$/.test(name)) return json(res, 400, { error: 'Username: 3 to 30 letters, numbers, dots or dashes.' });
     if (pw.length < 8 || pw.length > 200) return json(res, 400, { error: 'Password must be at least 8 characters.' });
     if (CODE && b.code !== CODE) { await wait(600); return json(res, 403, { error: 'That invite code is not right.' }); }
-    const u = rd(USERS, {});
-    if (u[name]) return json(res, 409, { error: 'That username is taken.' });
-    if (Object.keys(u).length >= MAX_USERS) return json(res, 403, { error: 'This site is full.' });
+    if (await store.getUser(name)) return json(res, 409, { error: 'That username is taken.' });
+    if (await store.countUsers() >= MAX_USERS) return json(res, 403, { error: 'This site is full.' });
     const salt = crypto.randomBytes(16).toString('hex'), id = crypto.randomBytes(6).toString('hex');
-    u[name] = { id, salt, hash: hashPw(pw, salt).toString('hex') }; wr(USERS, u);
-    return json(res, 200, { token: newSession(id) });
+    if (!(await store.addUser(name, { id, salt, hash: hashPw(pw, salt).toString('hex') }))) return json(res, 409, { error: 'That username is taken.' });
+    return json(res, 200, { token: await newSession(id) });
   }
-  const u = rd(USERS, {})[name];
+  const u = await store.getUser(name);
   const h = hashPw(pw, u ? u.salt : 'x'.repeat(32));
   if (!u || !crypto.timingSafeEqual(h, Buffer.from(u.hash, 'hex'))) { await wait(600); return json(res, 401, { error: 'Wrong username or password.' }); }
-  return json(res, 200, { token: newSession(u.id) });
+  return json(res, 200, { token: await newSession(u.id) });
 }
-const MIME = { '.html': 'text/html; charset=utf-8' };
-
-http.createServer(async (req, res) => {
+const COMMON = async (p, req, res) => {
+  if (p === '/api/config') return json(res, 200, { code: !!CODE, persistent: store.persistent });
+  if (p === '/api/signup' || p === '/api/login') { if (req.method !== 'POST') return json(res, 405, {}); return account(p, req, res); }
+  if (p === '/api/logout') { const t = req.headers['x-token']; if (t) await store.delSession(String(t)); return json(res, 200, { ok: true }); }
+  return null;
+};
+const server = http.createServer(async (req, res) => {
   const p = new URL(req.url, 'http://x').pathname;
   try {
     if (p.startsWith('/api/')) {
-      if (p === '/api/config') return json(res, 200, { code: !!CODE });
-      if (p === '/api/signup' || p === '/api/login') { if (req.method !== 'POST') return json(res, 405, {}); return account(p, req, res); }
-      if (p === '/api/logout') { const t = req.headers['x-token'], s = rd(SESS, {}); if (t && s[t]) { delete s[t]; wr(SESS, s); } return json(res, 200, { ok: true }); }
-      const uid = userOf(req);
+      if (await COMMON(p, req, res) !== null || res.writableEnded) return;
+      const uid = await userOf(req);
       if (!uid) { await wait(300); return json(res, 401, { error: 'sign in' }); }
-      const dm = p.match(/^\/api\/(links)$/);
-      if (dm) {
-        const f = path.join(udir(uid), dm[1] + '.json');
-        if (req.method === 'GET') {
-          let items = []; try { items = JSON.parse(fs.readFileSync(f, 'utf8')).items || []; } catch {}
-          return json(res, 200, { items });
-        }
-        if (req.method === 'PUT') {
-          const b = await readBody(req);
-          if (!Array.isArray(b.items)) return json(res, 400, { error: 'items' });
-          fs.writeFileSync(f + '.tmp', JSON.stringify({ items: b.items })); fs.renameSync(f + '.tmp', f);
-          return json(res, 200, { ok: true });
-        }
+      if (p === '/api/links' && req.method === 'GET') {
+        const d = await store.getDoc(uid, 'links') || {};
+        return json(res, 200, { items: d.items || [] });
+      }
+      if (p === '/api/links' && req.method === 'PUT') {
+        const b = await readBody(req);
+        if (!Array.isArray(b.items)) return json(res, 400, { error: 'items' });
+        await store.putDoc(uid, 'links', { items: b.items });
+        return json(res, 200, { ok: true });
       }
       if (p === '/api/meta' && req.method === 'POST') {
         const { url } = await readBody(req); let m = {};
@@ -145,7 +136,15 @@ http.createServer(async (req, res) => {
       }
       return json(res, 404, { error: 'not found' });
     }
-    res.writeHead(200, { 'content-type': MIME['.html'] });
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(fs.readFileSync(path.join(__dirname, 'public', 'index.html')));
-  } catch (e) { json(res, 500, { error: 'server' }); }
-}).listen(PORT, () => console.log('Link shelf on port ' + PORT + (CODE ? '' : ' (WARNING: SIGNUP_CODE not set, anyone with the URL can create an account)')));
+  } catch (e) { console.error(e); if (!res.headersSent) json(res, 500, { error: 'server' }); }
+});
+
+(async () => {
+  for (let i = 0; i < 4; i++) {
+    try { await store.init(); break; }
+    catch (e) { console.error('Database not ready:', e.message); if (i === 3) process.exit(1); await wait(2500); }
+  }
+  server.listen(PORT, () => console.log('Link shelf on port ' + PORT + ' (storage: ' + store.kind + ')' + (CODE ? '' : ' (WARNING: SIGNUP_CODE not set, anyone with the URL can create an account)')));
+})();

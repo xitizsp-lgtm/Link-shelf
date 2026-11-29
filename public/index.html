@@ -52,16 +52,17 @@ button.go{background:var(--accent);color:var(--on);border-color:var(--accent);fo
 </style>
 </head>
 <body>
-<div id="login"><div>
+<div id="login"><div><form id="lf" style="display:contents">
   <strong id="lt">Sign in</strong>
   <input id="un" aria-label="Username" placeholder="Username" autocomplete="username" autocapitalize="none" autocorrect="off">
   <input id="pw" type="password" aria-label="Password" placeholder="Password" autocomplete="current-password">
   <input id="code" aria-label="Invite code" placeholder="Invite code" autocomplete="off" hidden>
-  <button class="go" id="pwgo">Sign in</button>
+  <button class="go" id="pwgo" type="submit">Sign in</button>
   <button type="button" id="swap">New here? Create an account</button>
   <span id="pwerr" style="color:var(--mute)"></span>
-</div></div>
+</form></div></div>
 <main>
+  <div id="warn" hidden style="border:2px solid #b42318;border-radius:12px;padding:10px 14px;margin-bottom:16px;font-size:.92rem"><strong>Storage warning.</strong> This site doesn’t seem to have permanent storage on Render, so accounts and saved data can disappear whenever it restarts. In Render, set <code>DATABASE_URL</code> to your free database (the README explains how), or attach a Disk.</div>
   <button id="out" style="float:right">Sign out</button>
   <h1>Link shelf</h1>
   <p class="sub">Paste links. Each one becomes a card with its real title, sorted into a category.</p>
@@ -88,7 +89,8 @@ async function api(p,opt){
   return r.json();
 }
 let authMode='in',needCode=false;
-fetch('/api/config').then(r=>r.json()).then(c=>{needCode=!!c.code}).catch(()=>{});
+$('#un').value=store.get('ls-user');
+fetch('/api/config').then(r=>r.json()).then(c=>{needCode=!!c.code;if(c.persistent===false)$('#warn').hidden=false}).catch(()=>{});
 function showLogin(){$('#login').style.display='grid';$('#un').focus()}
 function setAuth(m){authMode=m;const up=m==='up';
   $('#lt').textContent=up?'Create your account':'Sign in';$('#pwgo').textContent=up?'Create account':'Sign in';
@@ -103,11 +105,10 @@ async function submitAuth(){
       body:JSON.stringify({username:$('#un').value,password:$('#pw').value,code:$('#code').value})});
     const j=await r.json();
     if(!r.ok){err.textContent=j.error||'Something went wrong.';return}
-    token=j.token;store.set('ls-token',token);$('#pw').value='';$('#login').style.display='none';await load();
+    token=j.token;store.set('ls-token',token);store.set('ls-user',$('#un').value.trim().toLowerCase());$('#pw').value='';$('#login').style.display='none';await load();
   }catch(e){if(e.message!=='auth')err.textContent='Couldn’t reach the server. Try again.'}
 }
-$('#pwgo').addEventListener('click',submitAuth);
-for(const id of ['#un','#pw','#code'])$(id).addEventListener('keydown',e=>{if(e.key==='Enter')submitAuth()});
+$('#lf').addEventListener('submit',e=>{e.preventDefault();submitAuth()});
 $('#out')?.addEventListener('click',async()=>{
   try{await fetch('/api/logout',{method:'POST',headers:{'x-token':token}})}catch(e){}
   token='';store.set('ls-token','');items=[];ready=false;if(typeof photoCache!=='undefined')photoCache.clear();render();setAuth('in');showLogin();
